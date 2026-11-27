@@ -1,0 +1,85 @@
+name: build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-test:
+    name: Linux build + tests (ASan/UBSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DNFSD_BUILD_GUI=OFF -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+      - name: Build
+        run: cmake --build build -j
+      - name: Smoke test
+        run: ctest --test-dir build --output-on-failure
+
+  windows:
+    name: Windows build (MSVC + Qt)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.7.3"
+          arch: win64_msvc2019_64
+          cache: true
+
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Smoke test (protocol)
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $dist = "dist/nfsd-windows-x64"
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          Copy-Item build/Release/nfsd_gui.exe, build/Release/nfsd_cli.exe $dist
+          windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw "$dist/nfsd_gui.exe"
+          # windeployqt cannot find the MSVC runtime on the runner, so ship it app-local:
+          # the zip then also starts on PCs without the Visual C++ Redistributable.
+          foreach ($n in "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll") {
+            $src = Join-Path $env:WINDIR "System32\$n"
+            if (Test-Path $src) { Copy-Item $src $dist } else { Write-Warning "$n not found in System32" }
+          }
+          Copy-Item README.md $dist
+          Compress-Archive -Path "$dist/*" -DestinationPath nfsd-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nfsd-windows-x64
+          path: nfsd-windows-x64.zip
+
+  release:
+    name: Publish release
+    needs: [linux-test, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nfsd-windows-x64
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: nfsd-windows-x64.zip
+          generate_release_notes: true
